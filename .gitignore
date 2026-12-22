@@ -1,0 +1,4 @@
+.bot-state.json
+.env
+agent_secret.json
+node_modules/
