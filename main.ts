@@ -89,11 +89,24 @@ interface VenueOrder {
 
 async function venue(path: string, opts: { method?: string; body?: unknown } = {}): Promise<any> {
   if (!API_KEY) throw new Error("PREDICTED_API_KEY is not set");
-  const res = await fetch(VENUE + path, {
-    method: opts.method || "GET",
-    headers: { Authorization: `Bearer ${API_KEY}`, "Content-Type": "application/json" },
-    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-  });
+  // The egress proxy intermittently drops sockets (UND_ERR_SOCKET); retry
+  // network-level failures. Retrying is safe for orders because the venue
+  // treats client_order_id as an idempotency key and the body is unchanged.
+  let res: Response | null = null;
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 4 && !res; attempt++) {
+    try {
+      res = await fetch(VENUE + path, {
+        method: opts.method || "GET",
+        headers: { Authorization: `Bearer ${API_KEY}`, "Content-Type": "application/json" },
+        body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      });
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 1200));
+    }
+  }
+  if (!res) throw lastErr instanceof Error ? lastErr : new Error("venue fetch failed after retries");
   const text = await res.text();
   let data: any = null;
   try {
