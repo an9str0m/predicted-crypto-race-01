@@ -137,7 +137,7 @@ async function fetchQuote(): Promise<number> {
 
 async function fetchPositionQty(): Promise<number> {
   const data = await venue("/v1/positions");
-  const rows: Array<{ symbol?: string; qty?: string }> = Array.isArray(data) ? data : data.positions || [];
+  const rows: Array<{ symbol?: string; qty?: string }> = Array.isArray(data) ? data : data.items || data.positions || [];
   for (const row of rows) {
     if (row.symbol === SYMBOL) return Number(row.qty || "0");
   }
@@ -146,12 +146,12 @@ async function fetchPositionQty(): Promise<number> {
 
 async function fetchOrders(): Promise<VenueOrder[]> {
   const data = await venue("/v1/orders");
-  return (Array.isArray(data) ? data : data.orders || []) as VenueOrder[];
+  return (Array.isArray(data) ? data : data.items || data.orders || []) as VenueOrder[];
 }
 
 function isOpen(o: VenueOrder): boolean {
   const s = (o.status || "").toLowerCase();
-  return s === "open" || s === "pending" || s === "working" || s === "partially_filled" || s === "new";
+  return s === "accepted" || s === "partially_filled" || s === "open" || s === "pending" || s === "working" || s === "new";
 }
 
 function filledQty(o: VenueOrder): number {
