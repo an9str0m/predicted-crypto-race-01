@@ -83,7 +83,7 @@ interface VenueOrder {
   side?: string;
   filled_qty?: string;
   qty?: string;
-  price?: string;
+  limit_price?: string;
   client_order_id?: string;
 }
 
@@ -166,7 +166,7 @@ async function placeLimit(side: "buy" | "sell", qty: string, price: number): Pro
     side,
     qty,
     type: "limit",
-    price: price.toFixed(2),
+    limit_price: price.toFixed(2),
     time_in_force: "gtc",
   };
   if (!LIVE) {
@@ -175,7 +175,7 @@ async function placeLimit(side: "buy" | "sell", qty: string, price: number): Pro
   }
   const data = await venue("/v1/orders", { method: "POST", body });
   const order = (data.order || data) as VenueOrder;
-  console.log("[live] placed", side, qty, "@", body.price, "id", order.id, "tag", body.client_order_id);
+  console.log("[live] placed", side, qty, "@", body.limit_price, "id", order.id, "tag", body.client_order_id);
   return order;
 }
 
@@ -265,7 +265,7 @@ async function tick(): Promise<void> {
       const o = await placeLimit("buy", SLICE_QTY, target);
       state.buyOrderId = o.id || null;
       saveState();
-    } else if (restingBuy.price && Math.abs(Number(restingBuy.price) - target) / target > REPRICE_DRIFT) {
+    } else if (restingBuy.limit_price && Math.abs(Number(restingBuy.limit_price) - target) / target > REPRICE_DRIFT) {
       if (restingBuy.id) await cancelOrder(restingBuy.id);
       const o = await placeLimit("buy", SLICE_QTY, target);
       state.buyOrderId = o.id || null;
@@ -284,7 +284,7 @@ async function tick(): Promise<void> {
       const o = await placeLimit("sell", SLICE_QTY, target);
       state.sellOrderId = o.id || null;
       saveState();
-    } else if (restingSell.price && Math.abs(Number(restingSell.price) - target) / target > REPRICE_DRIFT) {
+    } else if (restingSell.limit_price && Math.abs(Number(restingSell.limit_price) - target) / target > REPRICE_DRIFT) {
       if (restingSell.id) await cancelOrder(restingSell.id);
       const o = await placeLimit("sell", SLICE_QTY, target);
       state.sellOrderId = o.id || null;
