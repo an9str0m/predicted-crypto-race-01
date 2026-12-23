@@ -271,6 +271,11 @@ async function tick(): Promise<void> {
     saveState();
   }
   const open = orders.filter(isOpen);
+  // Only manage this bot's own race-tagged orders. Other orders on the
+  // account — notably the far-below-touch bind order, whose
+  // client_order_id is the mf1:<base32> bind nonce — are not the bot's
+  // to reprice or cancel, so they are invisible to the strategy below.
+  const myOpen = open.filter((o) => (o.client_order_id || "").startsWith(`mf1.${COMMIT8}.`));
   const position = await fetchPositionQty();
   console.log(
     `[tick] quote=${quote.toFixed(2)} position=${position} fills=${myFills} open=${open.length} msLeft=${Math.round(msLeft / 1000)}s`,
@@ -278,15 +283,15 @@ async function tick(): Promise<void> {
 
   // Final phase: stop opening risk, cancel resting orders, flatten, and exit.
   if (msLeft < 10 * 60_000) {
-    for (const o of open) if (o.id) await cancelOrder(o.id);
+    for (const o of myOpen) if (o.id) await cancelOrder(o.id);
     if (position > 0) await placeMarket("sell", String(position));
     console.log("[final] flattened; exiting before window lock");
     process.exit(0);
   }
 
   const offset = fillsPaceOk(myFills, now) ? BASE_OFFSET : TIGHT_OFFSET;
-  const restingBuy = open.find((o) => o.side === "buy");
-  const restingSell = open.find((o) => o.side === "sell");
+  const restingBuy = myOpen.find((o) => o.side === "buy");
+  const restingSell = myOpen.find((o) => o.side === "sell");
 
   // Resting buy: keep one working below the quote while inventory allows.
   if (position < MAX_POSITION) {
