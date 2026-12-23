@@ -159,6 +159,8 @@ function filledQty(o: VenueOrder): number {
 }
 
 async function placeLimit(side: "buy" | "sell", qty: string, price: number): Promise<VenueOrder> {
+  // BTC-USD trades in 0.1 price steps (venue instrument spec); round to it.
+  const px = Math.round(price * 10) / 10;
   const body = {
     client_order_id: nextTag(),
     symbol: SYMBOL,
@@ -166,7 +168,7 @@ async function placeLimit(side: "buy" | "sell", qty: string, price: number): Pro
     side,
     qty,
     type: "limit",
-    limit_price: price.toFixed(2),
+    limit_price: px.toFixed(1),
     time_in_force: "gtc",
   };
   if (!LIVE) {
