@@ -109,7 +109,7 @@ async function venue(path: string, opts: { method?: string; body?: unknown } = {
 
 // ---- market data (self-supplied; the venue streams no quotes) ----
 
-async function fetchQuote(): Promise<number> {
+async function fetchQuoteOnce(): Promise<number> {
   const override = process.env.QUOTE_URL || "";
   if (override) {
     const r = await fetch(override);
@@ -131,6 +131,21 @@ async function fetchQuote(): Promise<number> {
     if (Number.isFinite(p) && p > 0) return p;
     throw new Error("all quote sources failed");
   }
+}
+
+async function fetchQuote(): Promise<number> {
+  // The egress proxy drops requests intermittently; retry a few times
+  // inside the tick so one bad moment does not skip a whole cycle.
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await fetchQuoteOnce();
+    } catch (e) {
+      lastErr = e;
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("quote fetch failed after retries");
 }
 
 // ---- venue state helpers ----
