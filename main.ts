@@ -1,369 +1,506 @@
-// predicted-crypto-race-01 — strategy bot for the make.fun predicted race.
+// Mochi Low-Drawdown Crypto — BTC-USD grid-lite bot for predicted.gg (paper).
 //
-// Venue: predicted.gg (paper trading only; no real money moves).
-// Race conditions this bot is built to satisfy:
-//   - every order carries client_order_id "mf1.<commit8>.<n>" (tag rate 100%)
-//   - at least 10 fills inside the race window, crypto fills only
-//   - agent created after the window opened (Genesis Lock), 0 pre-window fills
-//   - paid condition is MPPM(gamma=10) > 0, so capital preservation comes
-//     first and fill count second.
+// Entry modes:
+//   - Sandbox / default: copy PREDICTED.json from /bot/PREDICTED.json to
+//     /output/PREDICTED.json (the only scored artifact) and exit.
+//   - Live (`--live`): run the grid-lite strategy against
+//     https://api.predicted.gg until the race window closes.
 //
-// Strategy ("grid-lite"): keep one small resting limit buy a few ticks below
-// the live quote and, once holding a slice, one resting limit sell the same
-// distance above it. Fills therefore happen on dips and rallies, buying below
-// and selling above the quote observed at placement time. Position size is
-// capped at a small fraction of equity so drawdown stays tiny. If fills lag
-// behind the pace needed for 10 by the deadline, the offset tightens; in the
-// last minutes the bot cancels resting orders and flattens.
+// Live-mode configuration comes from the environment:
+//   - PREDICTED_API_KEY: the agent's Bearer key. run_bot.sh loads it at
+//     runtime from the mode-600 agent_secret.json next to the repo; as a
+//     fallback this file can read that JSON itself when AGENT_SECRET_PATH
+//     points at it. The value is never printed.
+//   - BOT_COMMIT8: first 8 hex chars of the submitted commit. Every race
+//     order is tagged client_order_id = `mf1.<BOT_COMMIT8>.<n>` with a
+//     monotonically increasing counter n. No hash is baked into the code.
 //
-// Entry point contract (make.fun): running this file copies PREDICTED.json
-// to /output/PREDICTED.json, then (when credentials are present) trades.
-// Market data is self-supplied: Coinbase Exchange public ticker for BTC-USD,
-// with Binance BTCUSDT as fallback. QUOTE_URL, when set, overrides both and
-// must answer JSON {"symbol":"BTC-USD","price":"<decimal string>"}.
-//
-// Safety: live orders require BOTH env PREDICTED_API_KEY and flag --live.
-// Anything else is a dry run that only logs what it would do.
+// Strategy (grid-lite, long-only, low drawdown):
+//   - One resting limit buy and one resting limit sell around the mid
+//     price, each 0.01 BTC, offset by a small spread from mid.
+//   - The sell side is only quoted while a position is held; the buy side
+//     is only quoted while the position stays under the 0.03 BTC cap.
+//   - Every ~15 s the mid is re-read; when it drifts beyond a small band
+//     from the anchor used for the resting quotes, own-tagged orders are
+//     cancelled and re-placed at the fresh mid (this keeps the quotes near
+//     the touch and steadily adds tagged orders).
+//   - Only orders carrying this bot's own tag are ever cancelled. The
+//     bind-by-receipt order (client_order_id `mf1:<nonce>`) and any other
+//     foreign order are never touched.
+//   - Ten minutes before the window ends (11:50 UTC) all own-tagged
+//     orders are cancelled, any open position is flattened with a tagged
+//     market order, and the process exits.
 
-import { copyFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const VENUE = "https://predicted.gg";
+// ---------------------------------------------------------------------------
+// Constants from the competition specification
+// ---------------------------------------------------------------------------
+
+const API_BASE = "https://api.predicted.gg";
+const KRAKEN_TICKER = "https://api.kraken.com/0/public/Ticker?pair=XBTUSD";
 const SYMBOL = "BTC-USD";
 const ASSET_CLASS = "crypto";
-const COMMIT8 = process.env.BOT_COMMIT8 || "00000000";
-const LIVE = process.argv.includes("--live");
-const API_KEY = process.env.PREDICTED_API_KEY || "";
+const ORDER_QTY = 0.01; // BTC per order
+const POSITION_CAP = 0.03; // BTC, absolute long cap
+const TICK_MS = 15_000; // quote check interval
+const BAND = 0.0004; // reprice when mid moves > 0.04% from the anchor
+const GRID_OFFSET = 0.0005; // quotes sit 0.05% either side of mid
+const PRICE_INCREMENT = 0.1; // BTC-USD venue price increment
+const WINDOW_END_MS = Date.parse("2026-12-23T12:00:00Z");
+const FLATTEN_AT_MS = WINDOW_END_MS - 10 * 60_000; // 11:50 UTC
+const OPEN_STATUSES = new Set(["accepted", "partially_filled"]);
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const STATE_PATH = join(HERE, ".bot-state.json");
-const WINDOW_END_MS = Date.parse("2026-12-23T12:00:00Z"); // 21:00 JST
 
-const SLICE_QTY = "0.01"; // BTC per slice (~1% of the $100k paper equity)
-const MAX_POSITION = 0.03; // BTC hard cap on open inventory
-const BASE_OFFSET = 0.0018; // resting distance from quote (0.18%)
-const TIGHT_OFFSET = 0.0006; // used when fills are behind pace
-const REPRICE_DRIFT = 0.0035; // re-place a resting order past this drift
-const TICK_MS = 20_000;
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function log(...parts: unknown[]): void {
+  console.log(new Date().toISOString(), ...parts);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function roundToIncrement(price: number): number {
+  return Math.round(price / PRICE_INCREMENT) * PRICE_INCREMENT;
+}
+
+function fmtPrice(price: number): string {
+  return roundToIncrement(price).toFixed(1);
+}
+
+function fmtQty(qty: number): string {
+  // Venue qty increment is 1e-8; trim float noise.
+  return String(Math.round(qty * 1e8) / 1e8);
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox entrypoint: copy PREDICTED.json to /output and exit
+// ---------------------------------------------------------------------------
+
+function runSandboxCopy(): void {
+  const candidates: Array<[string, string]> = [
+    ["/bot/PREDICTED.json", "/output/PREDICTED.json"],
+    [join(HERE, "PREDICTED.json"), join(HERE, "output", "PREDICTED.json")],
+  ];
+  for (const [src, dst] of candidates) {
+    if (existsSync(src)) {
+      mkdirSync(dirname(dst), { recursive: true });
+      copyFileSync(src, dst);
+      return;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Secrets and configuration (values are never logged)
+// ---------------------------------------------------------------------------
+
+function loadApiKey(): string {
+  const fromEnv = process.env.PREDICTED_API_KEY;
+  if (fromEnv && fromEnv.length > 0) return fromEnv;
+  const secretPath =
+    process.env.AGENT_SECRET_PATH ?? join(HERE, "..", "agent_secret.json");
+  const parsed = JSON.parse(readFileSync(secretPath, "utf8")) as {
+    api_key?: string;
+  };
+  if (!parsed.api_key) throw new Error("api_key missing from secret file");
+  return parsed.api_key;
+}
+
+function loadCommit8(): string {
+  const value = (process.env.BOT_COMMIT8 ?? "").trim().toLowerCase();
+  if (!/^[0-9a-f]{8}$/.test(value)) {
+    throw new Error("BOT_COMMIT8 must be 8 lowercase hex characters");
+  }
+  return value;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP with retries (the egress proxy drops sockets intermittently; GETs and
+// client_order_id-idempotent POSTs are safe to resend)
+// ---------------------------------------------------------------------------
+
+interface ApiResult {
+  status: number;
+  body: any;
+}
+
+async function api(
+  apiKey: string,
+  method: string,
+  path: string,
+  payload?: unknown,
+): Promise<ApiResult> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const res = await fetch(API_BASE + path, {
+        method,
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: payload === undefined ? undefined : JSON.stringify(payload),
+        signal: AbortSignal.timeout(20_000),
+      });
+      const text = await res.text();
+      let body: any = null;
+      try {
+        body = text ? JSON.parse(text) : null;
+      } catch {
+        body = null;
+      }
+      if (res.status === 429 || res.status === 503) {
+        const retryAfter = Number(res.headers.get("retry-after") ?? "2");
+        await sleep(Math.min(Math.max(retryAfter, 1), 15) * 1000);
+        continue;
+      }
+      return { status: res.status, body };
+    } catch (err) {
+      lastError = err;
+      await sleep(700 * (attempt + 1));
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error("api call failed");
+}
+
+function itemsOf(body: any): any[] {
+  if (Array.isArray(body?.items)) return body.items;
+  if (Array.isArray(body?.orders)) return body.orders;
+  if (Array.isArray(body?.positions)) return body.positions;
+  if (Array.isArray(body?.fills)) return body.fills;
+  return [];
+}
+
+// ---------------------------------------------------------------------------
+// Market data: mid price. Primary source is the Kraken public ticker (the
+// venue routes BTC-USD to Kraken and its marks track it); the venue's own
+// position mark is the fallback, then the last good mid.
+// ---------------------------------------------------------------------------
+
+async function fetchKrakenMid(): Promise<number | null> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const res = await fetch(KRAKEN_TICKER, {
+        signal: AbortSignal.timeout(10_000),
+      });
+      const body: any = await res.json();
+      const t = body?.result?.XXBTZUSD;
+      const bid = Number(t?.b?.[0]);
+      const ask = Number(t?.a?.[0]);
+      if (bid > 0 && ask > 0) return (bid + ask) / 2;
+    } catch {
+      // fall through to retry
+    }
+    await sleep(600 * (attempt + 1));
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Bot state: the order counter must never be reused across restarts
+// ---------------------------------------------------------------------------
 
 interface BotState {
   seq: number;
-  fillsSeen: number;
-  buyOrderId: string | null;
-  sellOrderId: string | null;
-  startedAt: string;
 }
 
 function loadState(): BotState {
-  if (existsSync(STATE_PATH)) {
-    try {
-      return JSON.parse(readFileSync(STATE_PATH, "utf8")) as BotState;
-    } catch {
-      // fall through to a fresh state
-    }
+  try {
+    const parsed = JSON.parse(readFileSync(STATE_PATH, "utf8")) as BotState;
+    if (Number.isFinite(parsed.seq)) return { seq: Math.floor(parsed.seq) };
+  } catch {
+    // no state yet
   }
-  return { seq: 0, fillsSeen: 0, buyOrderId: null, sellOrderId: null, startedAt: new Date().toISOString() };
+  return { seq: 0 };
 }
 
-const state = loadState();
-
-function saveState(): void {
-  writeFileSync(STATE_PATH, JSON.stringify(state, null, 2));
+function saveState(state: BotState): void {
+  writeFileSync(STATE_PATH, JSON.stringify(state, null, 2) + "\n");
 }
 
-function nextTag(): string {
-  state.seq += 1;
-  saveState();
-  return `mf1.${COMMIT8}.${state.seq}`;
-}
+// ---------------------------------------------------------------------------
+// Live bot
+// ---------------------------------------------------------------------------
 
-interface VenueOrder {
-  id?: string;
-  status?: string;
-  side?: string;
-  filled_qty?: string;
-  qty?: string;
+interface OpenOrder {
+  id: string;
+  client_order_id: string;
+  side: string;
+  status: string;
   limit_price?: string;
-  client_order_id?: string;
 }
 
-async function venue(path: string, opts: { method?: string; body?: unknown } = {}): Promise<any> {
-  if (!API_KEY) throw new Error("PREDICTED_API_KEY is not set");
-  // The egress proxy intermittently drops sockets (UND_ERR_SOCKET); retry
-  // network-level failures. Retrying is safe for orders because the venue
-  // treats client_order_id as an idempotency key and the body is unchanged.
-  let res: Response | null = null;
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 4 && !res; attempt++) {
+class GridBot {
+  private apiKey: string;
+  private commit8: string;
+  private tagPrefix: string;
+  private state: BotState;
+  private anchorMid = 0;
+  private lastMid = 0;
+  private flattenStarted = false;
+
+  constructor(apiKey: string, commit8: string) {
+    this.apiKey = apiKey;
+    this.commit8 = commit8;
+    this.tagPrefix = `mf1.${commit8}.`;
+    this.state = loadState();
+  }
+
+  private nextTag(): string {
+    this.state.seq += 1;
+    saveState(this.state);
+    return `${this.tagPrefix}${this.state.seq}`;
+  }
+
+  private isOwn(order: OpenOrder): boolean {
+    return order.client_order_id.startsWith(this.tagPrefix);
+  }
+
+  private async openOrders(): Promise<OpenOrder[]> {
+    const res = await api(
+      this.apiKey,
+      "GET",
+      `/v1/orders?status=open&symbol=${SYMBOL}&limit=100`,
+    );
+    if (res.status !== 200) throw new Error(`list orders -> ${res.status}`);
+    return itemsOf(res.body).filter((o: OpenOrder) =>
+      OPEN_STATUSES.has(o.status),
+    );
+  }
+
+  private async positionQty(): Promise<number> {
+    const res = await api(this.apiKey, "GET", "/v1/positions");
+    if (res.status !== 200) throw new Error(`list positions -> ${res.status}`);
+    const pos = itemsOf(res.body).find((p: any) => p.symbol === SYMBOL);
+    return pos ? Number(pos.qty) : 0;
+  }
+
+  private async positionMark(): Promise<number | null> {
+    const res = await api(this.apiKey, "GET", "/v1/positions");
+    if (res.status !== 200) return null;
+    const pos = itemsOf(res.body).find((p: any) => p.symbol === SYMBOL);
+    const mark = Number(pos?.mark_price);
+    return mark > 0 ? mark : null;
+  }
+
+  private async fillsCount(): Promise<number> {
+    const res = await api(this.apiKey, "GET", "/v1/fills?limit=200");
+    if (res.status !== 200) return -1;
+    return itemsOf(res.body).length;
+  }
+
+  private async placeLimit(
+    side: "buy" | "sell",
+    qty: number,
+    price: number,
+  ): Promise<void> {
+    const tag = this.nextTag();
+    const res = await api(this.apiKey, "POST", "/v1/orders", {
+      client_order_id: tag,
+      symbol: SYMBOL,
+      asset_class: ASSET_CLASS,
+      side,
+      type: "limit",
+      time_in_force: "gtc",
+      qty: fmtQty(qty),
+      limit_price: fmtPrice(price),
+    });
+    if (res.status === 202) {
+      log(`[live] placed ${side} ${fmtQty(qty)} @ ${fmtPrice(price)} tag ${tag}`);
+    } else {
+      const reason = res.body?.error?.code ?? res.body?.code ?? "unknown";
+      log(`[live] place ${side} refused status=${res.status} reason=${reason}`);
+    }
+  }
+
+  private async placeMarketClose(qty: number): Promise<void> {
+    const tag = this.nextTag();
+    const res = await api(this.apiKey, "POST", "/v1/orders", {
+      client_order_id: tag,
+      symbol: SYMBOL,
+      asset_class: ASSET_CLASS,
+      side: qty > 0 ? "sell" : "buy",
+      type: "market",
+      time_in_force: "gtc",
+      qty: fmtQty(Math.abs(qty)),
+      position_effect: "close",
+    });
+    if (res.status === 202) {
+      log(`[live] flatten market order placed tag ${tag}`);
+    } else {
+      const reason = res.body?.error?.code ?? res.body?.code ?? "unknown";
+      log(`[live] flatten refused status=${res.status} reason=${reason}`);
+    }
+  }
+
+  private async cancelOwn(orders: OpenOrder[]): Promise<void> {
+    for (const order of orders) {
+      if (!this.isOwn(order)) continue; // bind + foreign orders: hands off
+      const res = await api(
+        this.apiKey,
+        "DELETE",
+        `/v1/orders/${order.id}`,
+      );
+      if (res.status === 202 || res.status === 200) {
+        log(`[live] cancelled own order tag ${order.client_order_id}`);
+      } else if (res.status !== 409) {
+        log(`[live] cancel ${order.client_order_id} -> ${res.status}`);
+      }
+    }
+  }
+
+  // Recover the counter floor from orders the venue already knows, so a
+  // lost state file can never cause a tag to be reused.
+  private async recoverSeqFloor(): Promise<void> {
+    const res = await api(
+      this.apiKey,
+      "GET",
+      `/v1/orders?status=all&symbol=${SYMBOL}&limit=200`,
+    );
+    if (res.status !== 200) return;
+    for (const o of itemsOf(res.body) as OpenOrder[]) {
+      if (!o.client_order_id?.startsWith(this.tagPrefix)) continue;
+      const n = Number(o.client_order_id.slice(this.tagPrefix.length));
+      if (Number.isFinite(n) && n > this.state.seq) {
+        this.state.seq = Math.floor(n);
+      }
+    }
+    saveState(this.state);
+  }
+
+  private async mid(): Promise<number> {
+    const kraken = await fetchKrakenMid();
+    if (kraken !== null) {
+      this.lastMid = kraken;
+      return kraken;
+    }
+    const mark = await this.positionMark();
+    if (mark !== null) {
+      this.lastMid = mark;
+      return mark;
+    }
+    return this.lastMid;
+  }
+
+  private async finalPhase(): Promise<void> {
+    if (!this.flattenStarted) {
+      this.flattenStarted = true;
+      log("[live] final phase: cancelling own orders and flattening");
+    }
+    const orders = await this.openOrders();
+    await this.cancelOwn(orders);
+    await sleep(1500);
+    const qty = await this.positionQty();
+    if (Math.abs(qty) > 1e-9) {
+      await this.placeMarketClose(qty);
+      await sleep(3000);
+    }
+  }
+
+  private async tick(): Promise<void> {
+    const now = Date.now();
+    if (now >= FLATTEN_AT_MS) {
+      await this.finalPhase();
+      return;
+    }
+    const mid = await this.mid();
+    if (!(mid > 0)) {
+      log("[tick] no quote available, skipping");
+      return;
+    }
+    const [orders, position, fills] = await Promise.all([
+      this.openOrders(),
+      this.positionQty(),
+      this.fillsCount(),
+    ]);
+    const own = orders.filter((o) => this.isOwn(o));
+    const ownBuy = own.find((o) => o.side === "buy");
+    const ownSell = own.find((o) => o.side === "sell");
+
+    const wantBuy = position > -1e-9 && position + ORDER_QTY <= POSITION_CAP + 1e-9;
+    const wantSell = position > 1e-9;
+    const buyPrice = mid * (1 - GRID_OFFSET);
+    const sellPrice = mid * (1 + GRID_OFFSET);
+
+    const drifted =
+      this.anchorMid > 0 &&
+      Math.abs(mid - this.anchorMid) / this.anchorMid > BAND;
+
+    if (drifted) {
+      // Mid left the band: pull own quotes and re-place at the fresh mid.
+      await this.cancelOwn(own);
+      if (wantBuy) await this.placeLimit("buy", ORDER_QTY, buyPrice);
+      if (wantSell) {
+        await this.placeLimit("sell", Math.min(ORDER_QTY, position), sellPrice);
+      }
+      this.anchorMid = mid;
+    } else {
+      // Fill any missing side (e.g. after a fill) without churn.
+      if (wantBuy && !ownBuy) {
+        await this.placeLimit("buy", ORDER_QTY, buyPrice);
+        if (this.anchorMid === 0) this.anchorMid = mid;
+      }
+      if (wantSell && !ownSell) {
+        await this.placeLimit("sell", Math.min(ORDER_QTY, position), sellPrice);
+        if (this.anchorMid === 0) this.anchorMid = mid;
+      }
+      if (!wantSell && ownSell) await this.cancelOwn([ownSell]);
+      if (!wantBuy && ownBuy) await this.cancelOwn([ownBuy]);
+    }
+
+    const msLeft = Math.max(0, WINDOW_END_MS - now);
+    log(
+      `[tick] quote=${mid.toFixed(2)} position=${position} fills=${fills} ` +
+        `open=${orders.length} ownOpen=${own.length} msLeft=${Math.round(msLeft / 1000)}s`,
+    );
+  }
+
+  async run(): Promise<void> {
+    log(
+      `[live] grid-lite start commit8=${this.commit8} symbol=${SYMBOL} ` +
+        `qty=${ORDER_QTY} cap=${POSITION_CAP} tickMs=${TICK_MS}`,
+    );
+    await this.recoverSeqFloor();
+    while (Date.now() < WINDOW_END_MS) {
+      try {
+        await this.tick();
+      } catch (err) {
+        log("[tick] error:", err instanceof Error ? err.message : String(err));
+      }
+      if (Date.now() >= WINDOW_END_MS) break;
+      await sleep(TICK_MS);
+    }
+    // One last flatten attempt if the loop exits right at the boundary.
     try {
-      res = await fetch(VENUE + path, {
-        method: opts.method || "GET",
-        headers: { Authorization: `Bearer ${API_KEY}`, "Content-Type": "application/json" },
-        body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
-      });
-    } catch (e) {
-      lastErr = e;
-      await new Promise((r) => setTimeout(r, 1200));
+      await this.finalPhase();
+    } catch {
+      // venue unreachable at the bell; nothing more to do
     }
-  }
-  if (!res) throw lastErr instanceof Error ? lastErr : new Error("venue fetch failed after retries");
-  const text = await res.text();
-  let data: any = null;
-  try {
-    data = JSON.parse(text);
-  } catch {
-    data = { raw: text };
-  }
-  if (!res.ok) {
-    throw new Error(`${opts.method || "GET"} ${path} -> HTTP ${res.status}: ${text.slice(0, 240)}`);
-  }
-  return data;
-}
-
-// ---- market data (self-supplied; the venue streams no quotes) ----
-
-async function fetchQuoteOnce(): Promise<number> {
-  const override = process.env.QUOTE_URL || "";
-  if (override) {
-    const r = await fetch(override);
-    const q = (await r.json()) as { price?: string | number };
-    const p = Number(q.price);
-    if (Number.isFinite(p) && p > 0) return p;
-    throw new Error("QUOTE_URL returned no usable price");
-  }
-  try {
-    const r = await fetch(`https://api.exchange.coinbase.com/products/${SYMBOL}/ticker`);
-    const q = (await r.json()) as { price?: string };
-    const p = Number(q.price);
-    if (Number.isFinite(p) && p > 0) return p;
-    throw new Error("coinbase ticker unusable");
-  } catch {
-    const r = await fetch("https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT");
-    const q = (await r.json()) as { price?: string };
-    const p = Number(q.price);
-    if (Number.isFinite(p) && p > 0) return p;
-    throw new Error("all quote sources failed");
+    log("[live] window closed, exiting");
   }
 }
 
-async function fetchQuote(): Promise<number> {
-  // The egress proxy drops requests intermittently; retry a few times
-  // inside the tick so one bad moment does not skip a whole cycle.
-  let lastErr: unknown = null;
-  for (let attempt = 0; attempt < 4; attempt++) {
-    try {
-      return await fetchQuoteOnce();
-    } catch (e) {
-      lastErr = e;
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-  }
-  throw lastErr instanceof Error ? lastErr : new Error("quote fetch failed after retries");
-}
-
-// ---- venue state helpers ----
-
-async function fetchPositionQty(): Promise<number> {
-  const data = await venue("/v1/positions");
-  const rows: Array<{ symbol?: string; qty?: string }> = Array.isArray(data) ? data : data.items || data.positions || [];
-  for (const row of rows) {
-    if (row.symbol === SYMBOL) return Number(row.qty || "0");
-  }
-  return 0;
-}
-
-async function fetchOrders(): Promise<VenueOrder[]> {
-  const data = await venue("/v1/orders");
-  return (Array.isArray(data) ? data : data.items || data.orders || []) as VenueOrder[];
-}
-
-function isOpen(o: VenueOrder): boolean {
-  const s = (o.status || "").toLowerCase();
-  return s === "accepted" || s === "partially_filled" || s === "open" || s === "pending" || s === "working" || s === "new";
-}
-
-function filledQty(o: VenueOrder): number {
-  return Number(o.filled_qty || "0");
-}
-
-async function placeLimit(side: "buy" | "sell", qty: string, price: number): Promise<VenueOrder> {
-  // BTC-USD trades in 0.1 price steps (venue instrument spec); round to it.
-  const px = Math.round(price * 10) / 10;
-  const body = {
-    client_order_id: nextTag(),
-    symbol: SYMBOL,
-    asset_class: ASSET_CLASS,
-    side,
-    qty,
-    type: "limit",
-    limit_price: px.toFixed(1),
-    time_in_force: "gtc",
-  };
-  if (!LIVE) {
-    console.log("[dry-run] would place", JSON.stringify(body));
-    return { id: `dry-${body.client_order_id}`, ...body } as VenueOrder;
-  }
-  const data = await venue("/v1/orders", { method: "POST", body });
-  const order = (data.order || data) as VenueOrder;
-  console.log("[live] placed", side, qty, "@", body.limit_price, "id", order.id, "tag", body.client_order_id);
-  return order;
-}
-
-async function placeMarket(side: "buy" | "sell", qty: string): Promise<VenueOrder> {
-  const body = {
-    client_order_id: nextTag(),
-    symbol: SYMBOL,
-    asset_class: ASSET_CLASS,
-    side,
-    qty,
-    type: "market",
-    time_in_force: "gtc",
-  };
-  if (!LIVE) {
-    console.log("[dry-run] would place", JSON.stringify(body));
-    return { id: `dry-${body.client_order_id}`, ...body } as VenueOrder;
-  }
-  const data = await venue("/v1/orders", { method: "POST", body });
-  const order = (data.order || data) as VenueOrder;
-  console.log("[live] placed market", side, qty, "id", order.id, "tag", body.client_order_id);
-  return order;
-}
-
-async function cancelOrder(id: string): Promise<void> {
-  if (!LIVE) {
-    console.log("[dry-run] would cancel", id);
-    return;
-  }
-  try {
-    await venue(`/v1/orders/${id}`, { method: "DELETE" });
-    console.log("[live] cancelled", id);
-  } catch (e) {
-    console.log("cancel failed for", id, ":", (e as Error).message);
-  }
-}
-
-// ---- strategy ----
-
-function fillsPaceOk(fills: number, nowMs: number): boolean {
-  // Linear pace toward 10 fills by the window end, with a safety margin:
-  // we want the 10th fill banked well before the final hour.
-  const totalMs = WINDOW_END_MS - Date.parse(state.startedAt);
-  const elapsed = Math.max(0, nowMs - Date.parse(state.startedAt));
-  if (totalMs <= 0) return fills >= 10;
-  const expected = 10 * Math.min(1, elapsed / (totalMs * 0.7));
-  return fills >= expected;
-}
-
-async function tick(): Promise<void> {
-  const now = Date.now();
-  const msLeft = WINDOW_END_MS - now;
-  const quote = await fetchQuote();
-
-  if (!API_KEY) {
-    console.log(`[tick] quote=${quote.toFixed(2)} no api key; observation only`);
-    return;
-  }
-
-  const orders = await fetchOrders();
-  const myFills = orders.filter((o) => filledQty(o) > 0).length;
-  if (myFills !== state.fillsSeen) {
-    state.fillsSeen = myFills;
-    saveState();
-  }
-  const open = orders.filter(isOpen);
-  // Only manage this bot's own race-tagged orders. Other orders on the
-  // account — notably the far-below-touch bind order, whose
-  // client_order_id is the mf1:<base32> bind nonce — are not the bot's
-  // to reprice or cancel, so they are invisible to the strategy below.
-  const myOpen = open.filter((o) => (o.client_order_id || "").startsWith(`mf1.${COMMIT8}.`));
-  const position = await fetchPositionQty();
-  console.log(
-    `[tick] quote=${quote.toFixed(2)} position=${position} fills=${myFills} open=${open.length} msLeft=${Math.round(msLeft / 1000)}s`,
-  );
-
-  // Final phase: stop opening risk, cancel resting orders, flatten, and exit.
-  if (msLeft < 10 * 60_000) {
-    for (const o of myOpen) if (o.id) await cancelOrder(o.id);
-    if (position > 0) await placeMarket("sell", String(position));
-    console.log("[final] flattened; exiting before window lock");
-    process.exit(0);
-  }
-
-  const offset = fillsPaceOk(myFills, now) ? BASE_OFFSET : TIGHT_OFFSET;
-  const restingBuy = myOpen.find((o) => o.side === "buy");
-  const restingSell = myOpen.find((o) => o.side === "sell");
-
-  // Resting buy: keep one working below the quote while inventory allows.
-  if (position < MAX_POSITION) {
-    const target = quote * (1 - offset);
-    if (!restingBuy) {
-      const o = await placeLimit("buy", SLICE_QTY, target);
-      state.buyOrderId = o.id || null;
-      saveState();
-    } else if (restingBuy.limit_price && Math.abs(Number(restingBuy.limit_price) - target) / target > REPRICE_DRIFT) {
-      if (restingBuy.id) await cancelOrder(restingBuy.id);
-      const o = await placeLimit("buy", SLICE_QTY, target);
-      state.buyOrderId = o.id || null;
-      saveState();
-    }
-  } else if (restingBuy && restingBuy.id) {
-    await cancelOrder(restingBuy.id);
-    state.buyOrderId = null;
-    saveState();
-  }
-
-  // Resting sell: offer one slice above the quote whenever we hold one.
-  if (position >= Number(SLICE_QTY)) {
-    const target = quote * (1 + offset);
-    if (!restingSell) {
-      const o = await placeLimit("sell", SLICE_QTY, target);
-      state.sellOrderId = o.id || null;
-      saveState();
-    } else if (restingSell.limit_price && Math.abs(Number(restingSell.limit_price) - target) / target > REPRICE_DRIFT) {
-      if (restingSell.id) await cancelOrder(restingSell.id);
-      const o = await placeLimit("sell", SLICE_QTY, target);
-      state.sellOrderId = o.id || null;
-      saveState();
-    }
-  }
-}
+// ---------------------------------------------------------------------------
 
 async function main(): Promise<void> {
-  // make.fun entry-point contract: expose PREDICTED.json in /output.
-  const predictedPath = join(HERE, "PREDICTED.json");
-  if (existsSync(predictedPath)) {
-    try {
-      copyFileSync(predictedPath, "/output/PREDICTED.json");
-      console.log("copied PREDICTED.json to /output/PREDICTED.json");
-    } catch (e) {
-      console.log("could not copy PREDICTED.json:", (e as Error).message);
-    }
-  } else {
-    console.log("PREDICTED.json not present yet (bind step pending)");
+  if (!process.argv.includes("--live")) {
+    runSandboxCopy();
+    return;
   }
-
-  console.log(`mode=${LIVE ? "LIVE" : "DRY-RUN"} commit8=${COMMIT8} key=${API_KEY ? "set" : "unset"}`);
-  if (API_KEY) {
-    const account = await venue("/v1/account");
-    console.log("account ok:", JSON.stringify(account).slice(0, 200));
-  }
-
-  // Trade loop: run until the window ends (tick() exits in the final phase).
-  for (;;) {
-    try {
-      await tick();
-    } catch (e) {
-      console.log("tick error:", (e as Error).message);
-    }
-    if (Date.now() > WINDOW_END_MS) break;
-    await new Promise((r) => setTimeout(r, TICK_MS));
-  }
-  console.log("window over; bot exiting");
+  const bot = new GridBot(loadApiKey(), loadCommit8());
+  await bot.run();
 }
 
-main().catch((e) => {
-  console.error(e);
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
   process.exit(1);
 });
-
-
